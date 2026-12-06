@@ -84,14 +84,19 @@ class Screen:
 
     def lobby(self, state):
         h, w = self.scr.getmaxyx()
-        if h < 22 or w < 60:
-            self.center(0, 'Enlarge terminal to 60 columns x 22 rows.')
+        if h < 25 or w < 60:
+            self.center(0, 'Enlarge terminal to 60 columns x 25 rows.')
             return
-        top = max(0, (h - 22) // 2)
+        top = max(0, (h - 25) // 2)
         finished = state['phase'] == 'finished'
         self.logo(top)
-        title = ('VICTORY / ' + state['winner'] if state['winner'] else 'DRAW') if finished else 'MULTIPLAYER LOBBY'
-        self.center(top + 8, title, self.color(3 if finished else 1))
+        title = 'MULTIPLAYER LOBBY'
+        if finished:
+            result = 'DRAW' if state['winner_id'] is None else ('VICTORY' if state['winner_id'] == state['you'] else 'DEFEAT')
+            title = ('MATCH ' if state['match_over'] else 'ROUND ') + result
+            if state['winner']:
+                title += ' / ' + state['winner']
+        self.center(top + 8, title, self.color((4 if state['winner_id'] == state['you'] else 2) if finished and state['winner_id'] is not None else (3 if finished else 1)))
         x = (w - 56) // 2
         self.frame(top + 9, x, 54, 6, self.color(1))
         for row, p in enumerate(state['players']):
@@ -103,10 +108,14 @@ class Screen:
         count = len(state['players'])
         capacity = state['capacity']
         self.center(top + 15, '● ' * count + '○ ' * (capacity - count) + f'  {count}/{capacity} ONLINE', self.color(1))
-        self.center(top + 17, '[R] REMATCH / READY    [Q] MENU' if finished else '[R] READY    [Q] MENU')
+        self.center(top + 17, ('[R] NEW MATCH    [Q] MENU' if state['match_over'] else '[R] NEXT ROUND    [Q] MENU') if finished else '[R] READY    [Q] MENU')
         if state['you'] == state['host']:
             self.center(top + 19, 'HOST  /  [2] [3] [4]  PLAYER SLOTS', self.color(3))
-        self.center(top + 20, 'All slots must be filled and ready.', curses.A_DIM)
+        self.center(top + 20, f"{state['speed'].upper()} / FIRST TO {state['goal']} / RTT {state.get('rtt', '--')} ms", self.color(1))
+        if state['you'] == state['host']:
+            self.center(top + 21, '[E] EASY [N] NORMAL [H] HARD', self.color(3))
+            self.center(top + 22, '[F] 3 WINS [G] 5 WINS (before first round)', curses.A_DIM)
+        self.center(top + 23, f"Round time: {state['elapsed']} s / All players must be ready." if finished else 'All slots must be filled and ready.', curses.A_DIM)
 
     def arena(self, state):
         h, w = self.scr.getmaxyx()
@@ -117,7 +126,7 @@ class Screen:
         left = (w - 2 * width - 2) // 2
         top = max(0, (h - height - 7) // 2)
         self.center(top, 'T R O N  /  A R E N A', self.color(1))
-        self.center(top + 1, f"ROUND {state['round']:02}   /   P{state['you']}   /   {state['phase'].upper()}", curses.A_DIM)
+        self.center(top + 1, f"ROUND {state['round']:02}   /   P{state['you']}   /   {state['phase'].upper()} / {state['elapsed']//60:02}:{state['elapsed']%60:02} / RTT {state.get('rtt', '--')} ms", curses.A_DIM)
         for index, p in enumerate(state['players']):
             status = '●' if p['alive'] else '×'
             label = f"{status} {p['name'][:10]:<10} {p['score']:02}"
@@ -127,7 +136,9 @@ class Screen:
             self.put(top + 4 + y, left + 1 + x * 2, '▓▓', self.color(i))
         for p in state['players']:
             if p['alive']:
-                self.put(top + 4 + p['y'], left + 1 + p['x'] * 2, '◆◆', self.color(p['id'], block=True))
+                self.put(top + 4 + p['y'], left + 1 + p['x'] * 2, {(1, 0): '→ ', (-1, 0): '← ', (0, 1): '↓ ', (0, -1): '↑ '}[tuple(p['d'])], self.color(p['id'], block=True))
+        for x, y, i in state.get('flash', []):
+            self.put(top + 4 + y, left + 1 + x * 2, '✕✕', self.color(3, block=True))
         if state['phase'] == 'countdown':
             digit = DIGITS.get(state['countdown'])
             if digit:
@@ -147,16 +158,39 @@ def game(ui, name):
         sock.setblocking(False)
         buf = b''
         state = None
+        outgoing = b''
+        ping_at = 0
+        rtt = '--'
+        dirty = True
+        flash_until = 0
+        seen_crashes = 0
+        seen_round = -1
+        flash = []
         while True:
-            k = scr.getch()
-            if k in (ord('q'), ord('Q')):
-                return
-            command = KEYS.get(k)
-            if k in (ord('2'), ord('3'), ord('4')):
-                command = f'capacity {chr(k)}'
-            if command:
+            now = time.monotonic()
+            for _ in range(32):
+                k = scr.getch()
+                if k == -1:
+                    break
+                if k in (ord('q'), ord('Q')):
+                    return
+                if k == curses.KEY_RESIZE:
+                    dirty = True
+                command = KEYS.get(k)
+                if k in (ord('2'), ord('3'), ord('4')):
+                    command = f'capacity {chr(k)}'
+                settings = {'e': 'speed easy', 'n': 'speed normal',
+                            'h': 'speed hard', 'f': 'goal 3', 'g': 'goal 5'}
+                if 0 <= k < 128:
+                    command = settings.get(chr(k).lower(), command)
+                if command and len(outgoing) < 4096:
+                    outgoing += (command + '\n').encode()
+            if now >= ping_at:
+                outgoing += f'ping {now}\n'.encode()
+                ping_at = now + 2
+            if outgoing:
                 try:
-                    sock.sendall((command + '\n').encode())
+                    outgoing = outgoing[sock.send(outgoing):]
                 except BlockingIOError:
                     pass
             try:
@@ -166,20 +200,42 @@ def game(ui, name):
                 buf += data
                 while b'\n' in buf:
                     line, buf = buf.split(b'\n', 1)
-                    state = json.loads(line)
+                    packet = json.loads(line)
+                    if 'pong' in packet:
+                        rtt = f"{(time.monotonic() - float(packet['pong'])) * 1000:.1f}"
+                    else:
+                        if 'error' in packet:
+                            raise ConnectionError(packet['error'])
+                        if packet['round'] != seen_round:
+                            seen_round = packet['round']
+                            seen_crashes = 0
+                            flash_until = 0
+                        if len(packet['crashes']) > seen_crashes:
+                            flash = packet['crashes'][seen_crashes:]
+                            seen_crashes = len(packet['crashes'])
+                            flash_until = now + 0.45
+                        state = packet
+                    dirty = True
             except BlockingIOError:
                 pass
-            scr.erase()
-            if not state:
-                ui.center(3, 'CONNECTING TO ARENA...', ui.color(1))
-            elif 'error' in state:
-                raise ConnectionError(state['error'])
-            elif state['phase'] in ('lobby', 'finished'):
-                ui.lobby(state)
-            else:
-                ui.arena(state)
-            scr.refresh()
-            time.sleep(0.025)
+            if flash_until and now >= flash_until:
+                flash_until = 0
+                dirty = True
+            if dirty:
+                scr.erase()
+                if not state:
+                    ui.center(3, 'CONNECTING TO ARENA...', ui.color(1))
+                else:
+                    state['rtt'] = rtt
+                    state['flash'] = flash if flash_until else []
+                    if state['phase'] in ('lobby', 'finished') and not flash_until:
+                        ui.lobby(state)
+                    else:
+                        ui.arena(state)
+                scr.noutrefresh()
+                curses.doupdate()
+                dirty = False
+            time.sleep(0.015)
 
 
 def prompt(ui):

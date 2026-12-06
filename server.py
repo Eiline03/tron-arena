@@ -14,10 +14,27 @@ host = None
 round_no = 0
 winner = None
 countdown_until = 0
+speed = 'normal'
+SPEEDS = {'easy': 0.30, 'normal': 0.16, 'hard': 0.10}
+goal = 3
+winner_id = None
+match_over = False
+round_started = 0
+elapsed = 0
+crashes = []
+next_step = 0
 
 
 def start():
-    global phase, round_no, winner, countdown_until
+    global phase, round_no, winner, countdown_until, winner_id, match_over, elapsed
+    if match_over:
+        for p in players.values():
+            p['score'] = 0
+        round_no = 0
+    match_over = False
+    winner_id = None
+    elapsed = 0
+    crashes.clear()
     trail.clear()
     round_no += 1
     winner = None
@@ -32,14 +49,17 @@ def start():
 
 
 def finish_if_needed():
-    global phase, winner
+    global phase, winner, winner_id, match_over, elapsed
     alive = [p for p in players.values() if p['alive']]
 
     if len(alive) <= 1:
         phase = 'finished'
+        elapsed = int(asyncio.get_running_loop().time() - round_started)
         winner = alive[0]['name'] if alive else None
         if alive:
             alive[0]['score'] += 1
+            winner_id = next(i for i, p in players.items() if p is alive[0])
+            match_over = alive[0]['score'] >= goal
 
 
 def step():
@@ -59,6 +79,7 @@ def step():
         if (not (0 <= x < WIDTH and 0 <= y < HEIGHT)
                 or (x, y) in trail or counts[x, y] > 1):
             p['alive'] = False
+            crashes.append([p['x'], p['y'], i])
         else:
             p.update(x=x, y=y)
             trail[x, y] = i
@@ -71,10 +92,11 @@ def state(i):
     return dict(
         you=i, host=host, capacity=capacity, phase=phase,
         round=round_no, winner=winner, countdown=int(remaining + 0.999),
-        width=WIDTH, height=HEIGHT,
+        width=WIDTH, height=HEIGHT, speed=speed, goal=goal,
+        winner_id=winner_id, match_over=match_over, elapsed=elapsed, crashes=crashes,
         trail=[[x, y, v] for (x, y), v in trail.items()],
         players=[dict(id=k, **{a: p[a] for a in
-                 ('name', 'x', 'y', 'alive', 'ready', 'score')})
+                 ('name', 'x', 'y', 'alive', 'ready', 'score', 'd')})
                  for k, p in sorted(players.items())]
     )
 
@@ -85,7 +107,7 @@ async def send_error(writer, message):
 
 
 async def handle(reader, writer):
-    global phase, capacity, host, winner
+    global phase, capacity, host, winner, speed, goal, match_over, winner_id, round_no, elapsed
     i = None
     try:
         line = await asyncio.wait_for(reader.readline(), timeout=10)
@@ -113,6 +135,9 @@ async def handle(reader, writer):
         while line := await reader.readline():
             cmd = line.decode(errors='ignore').strip()
             p = players[i]
+            if cmd.startswith('ping '):
+                writer.write((json.dumps({'pong': cmd[5:]}) + '\n').encode())
+                continue
             if cmd == 'quit':
                 break
             if cmd == 'ready' and phase in ('lobby', 'finished'):
@@ -122,6 +147,14 @@ async def handle(reader, writer):
                 d = DIRS[cmd]
                 if d != tuple(-v for v in p['d']):
                     p['pending'] = d
+            elif i == host and phase in ('lobby', 'finished') and (cmd.startswith('speed ') or cmd.startswith('goal ')):
+                kind, value = cmd.split(' ', 1)
+                if kind == 'speed' and value in SPEEDS:
+                    speed = value
+                elif kind == 'goal' and value in ('3', '5') and (phase == 'lobby' or match_over):
+                    goal = int(value)
+                for player in players.values():
+                    player['ready'] = False
             elif cmd.startswith('capacity ') and i == host and phase in ('lobby', 'finished'):
                 value = cmd.split()[-1]
                 if value in ('2', '3', '4') and int(value) >= len(players):
@@ -147,6 +180,13 @@ async def handle(reader, writer):
                 trail.clear()
                 winner = None
                 capacity = 2
+                speed = 'normal'
+                goal = 3
+                match_over = False
+                winner_id = None
+                round_no = 0
+                elapsed = 0
+                crashes.clear()
         writer.close()
         try:
             await writer.wait_closed()
@@ -155,26 +195,34 @@ async def handle(reader, writer):
 
 
 async def loop():
-    global phase
+    global phase, round_started, next_step, elapsed
     while True:
+        now = asyncio.get_running_loop().time()
         if phase in ('lobby', 'finished'):
             if len(players) == capacity and all(p['ready'] for p in players.values()):
                 start()
-        elif phase == 'countdown':
-            if asyncio.get_running_loop().time() >= countdown_until:
-                phase = 'playing'
+        elif phase == 'countdown' and now >= countdown_until:
+            phase = 'playing'
+            round_started = now
+            next_step = now + SPEEDS[speed]
         elif phase == 'playing':
-            step()
+            elapsed = int(now - round_started)
+            if now >= next_step:
+                next_step = now + SPEEDS[speed]
+                step()
         for i, p in list(players.items()):
             writer = p['writer']
             try:
                 if writer.transport.get_write_buffer_size() > 65536:
                     writer.close()
                     continue
-                writer.write((json.dumps(state(i)) + '\n').encode())
+                payload = json.dumps(state(i), separators=(',', ':'))
+                if payload != p.get('last_state'):
+                    writer.write((payload + '\n').encode())
+                    p['last_state'] = payload
             except OSError:
                 writer.close()
-        await asyncio.sleep(0.16)
+        await asyncio.sleep(0.02)
 
 
 async def main():
