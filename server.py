@@ -17,6 +17,9 @@ countdown_until = 0
 speed = 'normal'
 SPEEDS = {'easy': 0.30, 'normal': 0.16, 'hard': 0.10}
 goal = 3
+INITIAL_TAIL = 8
+TAIL_GROWTH = 4
+GROWTH_INTERVAL = 5
 winner_id = None
 match_over = False
 round_started = 0
@@ -62,6 +65,31 @@ def finish_if_needed():
             match_over = alive[0]['score'] >= goal
 
 
+def tail_limit():
+    return INITIAL_TAIL + (elapsed // GROWTH_INTERVAL) * TAIL_GROWTH
+
+
+def decay_trails():
+    """Remove old cells in traversal order, keeping live heads occupied."""
+    cells_by_player = {}
+
+    for cell, owner in trail.items():
+        cells_by_player.setdefault(owner, []).append(cell)
+
+    for owner, cells in cells_by_player.items():
+        player = players.get(owner)
+
+        if player is not None and player['alive']:
+            # The occupied cells include the head plus the tail.
+            excess = max(0, len(cells) - tail_limit() - 1)
+        else:
+            # A defeated or disconnected player's trail fades one cell per step.
+            excess = 1
+
+        for cell in cells[:excess]:
+            del trail[cell]
+
+
 def step():
     targets = {}
     for i, p in players.items():
@@ -84,6 +112,7 @@ def step():
             p.update(x=x, y=y)
             trail[x, y] = i
 
+    decay_trails()
     finish_if_needed()
 
 
